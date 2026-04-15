@@ -1,0 +1,427 @@
+---
+title: "Untitled"
+author: "Ananya"
+date: "2026-03-24"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+library(dplyr)
+library(stringr)
+```
+
+```{r cars}
+movies <- read.csv("finalsubmissiondataset.csv", stringsAsFactors = FALSE)
+tweets <- read.csv("Tweets.csv", stringsAsFactors = FALSE)
+```
+
+
+```{r pressure, echo=FALSE}
+names(movies)
+names(tweets)
+```
+
+
+```{r}
+str(tweets)
+```
+```{r}
+twitter_movie <- tweets %>%
+  group_by(tconst) %>%
+  summarise(
+    avg_sentiment = mean(SentimentScore, na.rm = TRUE),
+    tweet_volume  = n(),
+    avg_retweets  = mean(retweets, na.rm = TRUE),
+    avg_favorites = mean(favorites, na.rm = TRUE),
+    .groups = "drop"
+  )
+```
+
+```{r}
+twitter_movie <- twitter_movie %>%
+  mutate(
+    tweet_volume_log = log1p(tweet_volume)
+  )
+
+write.csv(twitter_movie, "twitter_clean.csv", row.names = FALSE)
+```
+
+
+```{r}
+movies <- read.csv("finalsubmissiondataset.csv", stringsAsFactors = FALSE)
+
+matched_twitter <- movies %>%
+  left_join(twitter_movie, by = c("imdb_id" = "tconst"))
+```
+
+
+```{r}
+matched_twitter %>%
+  summarise(
+    min_year = min(Year, na.rm = TRUE),
+    max_year = max(Year, na.rm = TRUE)
+  )
+```
+```{r}
+library(caret)
+library(glmnet)
+library(randomForest)
+library(xgboost)
+library(Metrics)
+
+# Create modeling dataset
+model_data <- matched_twitter %>%
+  mutate(
+    main_genre = as.factor(main_genre)
+   ) %>%
+  select(
+    log_worldwide,
+    log_budget,
+    Year,
+    main_genre,
+    tweet_volume_log,
+    avg_sentiment
+  ) %>%
+  na.omit()
+
+nrow(model_data)
+```
+
+
+
+```{r}
+set.seed(123)
+
+train_idx <- createDataPartition(model_data$log_worldwide, p = 0.8, list = FALSE)
+train <- model_data[train_idx, ]
+test  <- model_data[-train_idx, ]
+```
+
+
+```{r}
+# Create model matrices
+x_train <- model.matrix(log_worldwide ~ ., train)[, -1]
+x_test  <- model.matrix(log_worldwide ~ ., test)[, -1]
+
+y_train <- train$log_worldwide
+y_test  <- test$log_worldwide
+```
+
+
+
+
+```{r}
+set.seed(123)
+
+cv_en <- cv.glmnet(x_train, y_train, alpha = 0.5, nfolds = 10)
+en_model <- glmnet(x_train, y_train, alpha = 0.5, lambda = cv_en$lambda.min)
+
+en_pred <- predict(en_model, x_test)
+
+en_rmse <- rmse(y_test, en_pred)
+en_mae  <- mae(y_test, en_pred)
+en_r2   <- cor(y_test, en_pred)^2
+```
+
+
+```{r}
+set.seed(123)
+
+rf_model <- randomForest(
+  x = x_train,
+  y = y_train,
+  ntree = 500,
+  mtry = floor(sqrt(ncol(x_train)))
+)
+
+rf_pred <- predict(rf_model, x_test)
+
+rf_rmse <- rmse(y_test, rf_pred)
+rf_mae  <- mae(y_test, rf_pred)
+rf_r2   <- cor(y_test, rf_pred)^2
+```
+
+```{r}
+dtrain <- xgb.DMatrix(data = x_train, label = y_train)
+dtest  <- xgb.DMatrix(data = x_test, label = y_test)
+
+params <- list(
+  objective = "reg:squarederror",
+  eta = 0.05,
+  max_depth = 6,
+  subsample = 0.8,
+  colsample_bytree = 0.8
+)
+
+set.seed(123)
+
+xgb_model <- xgb.train(
+  params = params,
+  data = dtrain,
+  nrounds = 500,
+  verbose = 0
+)
+
+xgb_pred <- predict(xgb_model, newdata = dtest)
+
+xgb_rmse <- rmse(y_test, xgb_pred)
+xgb_mae  <- mae(y_test, xgb_pred)
+xgb_r2   <- cor(y_test, xgb_pred)^2
+```
+
+```{r}
+results <- tibble(
+  Model = c("Elastic Net", "Random Forest", "XGBoost"),
+  MAE   = c(en_mae, rf_mae, xgb_mae),
+  R2    = c(en_r2, rf_r2, xgb_r2)
+)
+
+results
+```
+
+
+```{r}
+# =========================
+# TWITTER FULL MODEL (WITH IMDb + CRITICS)
+# =========================
+
+# ---- Extended dataset ----
+model_data_full <- matched_twitter %>%
+  mutate(
+    tweet_volume_log = log1p(tweet_volume),
+    main_genre = as.factor(main_genre)
+  ) %>%
+  select(
+    log_worldwide,
+    log_budget,
+    imdb_rating,
+    imdb_votes_log,
+    Metascore,
+    RottenTomatoes,
+    runtime_num,
+    Year,
+    main_genre,
+    tweet_volume_log,
+    avg_sentiment
+  ) %>%
+  na.omit()
+
+# ---- Train/Test split ----
+set.seed(123)
+
+train_idx_full <- createDataPartition(model_data_full$log_worldwide, p = 0.8, list = FALSE)
+train_full <- model_data_full[train_idx_full, ]
+test_full  <- model_data_full[-train_idx_full, ]
+
+# ---- Model matrices ----
+x_train_full <- model.matrix(log_worldwide ~ ., train_full)[, -1]
+x_test_full  <- model.matrix(log_worldwide ~ ., test_full)[, -1]
+
+y_train_full <- train_full$log_worldwide
+y_test_full  <- test_full$log_worldwide
+
+
+# =========================
+# Elastic Net (FULL)
+# =========================
+set.seed(123)
+
+cv_en_full <- cv.glmnet(x_train_full, y_train_full, alpha = 0.5)
+
+en_model_full <- glmnet(
+  x_train_full,
+  y_train_full,
+  alpha = 0.5,
+  lambda = cv_en_full$lambda.min
+)
+
+en_pred_full <- predict(en_model_full, x_test_full)
+
+en_mae_full <- mae(y_test_full, en_pred_full)
+en_r2_full  <- cor(y_test_full, en_pred_full)^2
+
+
+# =========================
+# Random Forest (FULL)
+# =========================
+set.seed(123)
+
+rf_model_full <- randomForest(
+  x = x_train_full,
+  y = y_train_full,
+  ntree = 500
+)
+
+rf_pred_full <- predict(rf_model_full, x_test_full)
+
+rf_mae_full <- mae(y_test_full, rf_pred_full)
+rf_r2_full  <- cor(y_test_full, rf_pred_full)^2
+
+
+# =========================
+# XGBoost (FULL)
+# =========================
+dtrain_full <- xgb.DMatrix(data = x_train_full, label = y_train_full)
+dtest_full  <- xgb.DMatrix(data = x_test_full, label = y_test_full)
+
+params <- list(
+  objective = "reg:squarederror",
+  eta = 0.05,
+  max_depth = 6,
+  subsample = 0.8,
+  colsample_bytree = 0.8
+)
+
+set.seed(123)
+
+xgb_model_full <- xgb.train(
+  params = params,
+  data = dtrain_full,
+  nrounds = 500,
+  verbose = 0
+)
+
+xgb_pred_full <- predict(xgb_model_full, dtest_full)
+
+xgb_mae_full <- mae(y_test_full, xgb_pred_full)
+xgb_r2_full  <- cor(y_test_full, xgb_pred_full)^2
+
+
+# =========================
+# RESULTS TABLE (FULL MODEL)
+# =========================
+
+twitter_full_results <- tibble(
+  Model = c("Elastic Net", "Random Forest", "XGBoost"),
+  MAE   = c(en_mae_full, rf_mae_full, xgb_mae_full),
+  R2    = c(en_r2_full, rf_r2_full, xgb_r2_full)
+)
+
+
+twitter_full_results
+nrow(model_data_full)
+```
+
+
+```{r}
+# =========================
+# SHAP ANALYSIS (REDUCED + FULL MODELS)
+# =========================
+
+library(SHAPforxgboost)
+
+# =========================
+# 1. REDUCED MODEL SHAP
+# =========================
+
+cat("\n=========================\n")
+cat("SHAP - REDUCED MODEL\n")
+cat("=========================\n\n")
+
+# Compute SHAP values
+shap_values_reduced <- shap.values(
+  xgb_model = xgb_model,
+  X_train = x_train
+)
+
+# Prepare long format
+shap_long_reduced <- shap.prep(
+  shap_contrib = shap_values_reduced$shap_score,
+  X_train = x_train
+)
+
+# Plot
+shap.plot.summary(shap_long_reduced)
+
+
+# =========================
+# 2. FULL MODEL SHAP
+# =========================
+
+cat("\n=========================\n")
+cat("SHAP - FULL MODEL\n")
+cat("=========================\n\n")
+
+# Compute SHAP values
+shap_values_full <- shap.values(
+  xgb_model = xgb_model_full,
+  X_train = x_train_full
+)
+
+# Prepare long format
+shap_long_full <- shap.prep(
+  shap_contrib = shap_values_full$shap_score,
+  X_train = x_train_full
+)
+
+# Plot
+shap.plot.summary(shap_long_full)
+```
+
+```{r}
+ggplot(model_data, aes(x = tweet_volume_log)) +
+  geom_histogram(bins = 30, fill = "#4C78A8") +
+  labs(
+    title = "Distribution of Log-Transformed Twitter Volume",
+    x = "Log(Twitter Volume)",
+    y = "Count"
+  ) +
+  theme_minimal()
+```
+
+
+```{r}
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+
+twitter_reduced_df <- tibble(
+  actual = y_test,
+  ElasticNet = as.numeric(en_pred),
+  RandomForest = rf_pred,
+  XGBoost = xgb_pred
+)
+
+twitter_reduced_long <- twitter_reduced_df %>%
+  pivot_longer(-actual, names_to = "Model", values_to = "pred")
+
+ggplot(twitter_reduced_long, aes(x = actual, y = pred)) +
+  geom_point(alpha = 0.4) +
+  geom_abline(color = "red") +
+  facet_wrap(~ Model) +
+  coord_equal() +   # ✅ THIS IS THE FIX
+  labs(
+    title = "Predicted vs Actual log(Worldwide Revenue) - Twitter Reduced Model",
+    x = "actual",
+    y = "pred"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+twitter_full_df <- tibble(
+  actual = y_test_full,
+  ElasticNet = as.numeric(en_pred_full),
+  RandomForest = rf_pred_full,
+  XGBoost = xgb_pred_full
+)
+
+twitter_full_long <- twitter_full_df %>%
+  pivot_longer(-actual, names_to = "Model", values_to = "pred")
+
+ggplot(twitter_full_long, aes(x = actual, y = pred)) +
+  geom_point(alpha = 0.4) +
+  geom_abline(color = "red") +
+  facet_wrap(~ Model) +
+  coord_equal() +
+  labs(
+    title = "Predicted vs Actual log(Worldwide Revenue) - Twitter Full Model",
+    x = "actual",
+    y = "pred"
+  ) +
+  theme_minimal()
+```
+
+
+
+
