@@ -1,0 +1,272 @@
+---
+title: "Youtube+Twitter+Primarydataset"
+author: "Ananya"
+date: "2026-04-01"
+output: html_document
+---
+
+```{r}
+library(dplyr)
+library(ggplot2)
+library(caret)
+library(Metrics)
+library(xgboost)
+```
+
+```{r}
+movies  <- read.csv("finalsubmissiondataset.csv", stringsAsFactors = FALSE)
+twitter <- read.csv("twitter_clean.csv", stringsAsFactors = FALSE)
+youtube <- read.csv("youtube_clean.csv", stringsAsFactors = FALSE)
+
+
+clean_title <- function(x) {
+  x %>%
+    as.character() %>%
+    str_to_lower() %>%
+    str_replace_all("[^a-z0-9 ]", "") %>%
+    str_squish()
+}
+
+
+# --- IDs ---
+movies$imdb_id <- as.character(movies$imdb_id)
+twitter$tconst <- as.character(twitter$tconst)
+
+# --- Titles (FIXED HERE) ---
+movies$title_clean  <- clean_title(movies$Movie_Title)
+youtube$title_clean <- clean_title(youtube$title_clean)
+
+# --- Years ---
+movies$Year  <- as.numeric(movies$Year)
+youtube$Year <- as.numeric(youtube$Year)
+
+# =========================
+# 4. CREATE INTERSECTION
+# =========================
+
+# IMDb + Twitter
+data_tw <- movies %>%
+  inner_join(twitter, by = c("imdb_id" = "tconst"))
+
+# Add YouTube
+data_full <- data_tw %>%
+  inner_join(youtube, by = c("title_clean", "Year"))
+
+
+cat("Total IMDb:", nrow(movies), "\n")
+
+cat("After Twitter merge:",
+    nrow(data_tw), "\n")
+
+cat("Final intersection:",
+    nrow(data_full), "\n")
+
+data_full <- data_full %>%
+  distinct(imdb_id, .keep_all = TRUE)
+
+
+write.csv(data_full, "FINAL_INTERSECTION_DATASET.csv", row.names = FALSE)
+
+```
+
+```{r}
+
+library(dplyr)
+library(caret)
+library(glmnet)
+library(randomForest)
+library(xgboost)
+library(Metrics)
+library(tibble)
+library(ggplot2)
+library(tidyr)
+
+final_data <- read.csv("FINAL_INTERSECTION_DATASET.csv", stringsAsFactors = FALSE)
+```
+
+```{r}
+
+model_data <- final_data %>%
+  mutate(
+    main_genre = as.factor(main_genre)
+  ) %>%
+  select(
+    log_worldwide,
+    log_budget,
+    imdb_rating,
+    imdb_votes_log,
+    Metascore,
+    RottenTomatoes,
+    runtime_num,
+    Year,
+    main_genre,
+    sentiment_index,
+    discussion_volume_log,
+    avg_sentiment,
+    tweet_volume_log
+  ) %>%
+  na.omit()
+
+cat("Final modeling sample:", nrow(model_data), "\n")
+
+
+set.seed(123)
+
+train_idx <- createDataPartition(model_data$log_worldwide, p = 0.8, list = FALSE)
+train <- model_data[train_idx, ]
+test  <- model_data[-train_idx, ]
+
+x_train <- model.matrix(log_worldwide ~ ., data = train)[, -1]
+x_test  <- model.matrix(log_worldwide ~ ., data = test)[, -1]
+
+y_train <- train$log_worldwide
+y_test  <- test$log_worldwide
+
+
+set.seed(123)
+
+cv_en <- cv.glmnet(
+  x_train,
+  y_train,
+  alpha = 0.5,
+  nfolds = 10
+)
+
+en_model <- glmnet(
+  x_train,
+  y_train,
+  alpha = 0.5,
+  lambda = cv_en$lambda.min
+)
+
+en_pred <- as.numeric(predict(en_model, x_test))
+
+en_mae  <- mae(y_test, en_pred)
+en_rmse <- rmse(y_test, en_pred)
+en_r2   <- cor(y_test, en_pred)^2
+
+
+set.seed(123)
+
+rf_model <- randomForest(
+  x = x_train,
+  y = y_train,
+  ntree = 500,
+  mtry = floor(sqrt(ncol(x_train)))
+)
+
+rf_pred <- predict(rf_model, x_test)
+
+rf_mae  <- mae(y_test, rf_pred)
+rf_rmse <- rmse(y_test, rf_pred)
+rf_r2   <- cor(y_test, rf_pred)^2
+
+
+dtrain <- xgb.DMatrix(data = x_train, label = y_train)
+dtest  <- xgb.DMatrix(data = x_test, label = y_test)
+
+params <- list(
+  objective = "reg:squarederror",
+  eta = 0.05,
+  max_depth = 6,
+  subsample = 0.8,
+  colsample_bytree = 0.8
+)
+
+set.seed(123)
+
+xgb_model <- xgb.train(
+  params = params,
+  data = dtrain,
+  nrounds = 500,
+  verbose = 0
+)
+
+xgb_pred <- predict(xgb_model, newdata = dtest)
+
+xgb_mae  <- mae(y_test, xgb_pred)
+xgb_rmse <- rmse(y_test, xgb_pred)
+xgb_r2   <- cor(y_test, xgb_pred)^2
+
+
+results <- tibble(
+  Model = c("Elastic Net", "Random Forest", "XGBoost"),
+  MAE   = c(en_mae, rf_mae, xgb_mae),
+  RMSE  = c(en_rmse, rf_rmse, xgb_rmse),
+  R2    = c(en_r2, rf_r2, xgb_r2)
+)
+
+print(results)
+```
+
+```{r}
+plot_df <- tibble(
+  actual = y_test,
+  ElasticNet = en_pred,
+  RandomForest = rf_pred,
+  XGBoost = xgb_pred
+)
+
+plot_long <- plot_df %>%
+  pivot_longer(-actual, names_to = "Model", values_to = "pred")
+
+ggplot(plot_long, aes(x = actual, y = pred)) +
+  geom_point(alpha = 0.4) +
+  geom_abline(color = "red") +
+  facet_wrap(~ Model) +
+  coord_equal() +
+  labs(
+    title = "Predicted vs Actual log(Worldwide Revenue) - Final Intersection Model",
+    x = "Actual",
+    y = "Predicted"
+  ) +
+  theme_minimal()
+```
+
+
+```{r}
+write.csv(results, "final_intersection_model_results.csv", row.names = FALSE)
+write.csv(en_coefs, "final_intersection_elastic_net_coefficients.csv", row.names = FALSE)
+write.csv(rf_imp, "final_intersection_random_forest_importance.csv", row.names = FALSE)
+write.csv(xgb_imp, "final_intersection_xgboost_importance.csv", row.names = FALSE)
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+```{r}
+# =========================
+# FINAL RESULTS TABLE (R2 + MAE)
+# =========================
+
+results <- data.frame(
+  Model = c("Elastic Net", "Random Forest", "XGBoost"),
+  R2    = c(en_r2, rf_r2, xgb_r2),
+  MAE   = c(en_mae, rf_mae, xgb_mae),
+  RMSE  = c(en_rmse, rf_rmse, xgb_rmse)
+)
+
+# Round for presentation
+results <- results %>%
+  mutate(
+    R2 = round(R2, 4),
+    MAE = round(MAE, 4),
+    RMSE = round(RMSE, 4)
+  )
+
+print(results)
+```
+
+
+

@@ -1,0 +1,305 @@
+
+---
+title: "Youtube dataset"
+author: "Ananya"
+date: "2026-04-01"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+library(dplyr)
+library(stringr)
+library(caret)
+library(glmnet)
+library(randomForest)
+library(xgboost)
+library(Metrics)
+library(ggplot2)
+library(tibble)
+library(tidyr)
+library(SHAPforxgboost)
+```
+
+```{r}
+movies  <- read.csv("finalsubmissiondataset.csv", stringsAsFactors = FALSE)
+youtube <- read.csv("movies_youtube_sentiments.csv", stringsAsFactors = FALSE)
+```
+
+```{r}
+clean_title <- function(x) {
+  x %>%
+    as.character() %>%
+    str_to_lower() %>%
+    str_replace_all("[^a-z0-9 ]", "") %>%
+    str_squish()
+}
+
+extract_sentiment <- function(df) {
+  df %>%
+    mutate(
+      positive = as.numeric(str_extract(sentiment_scores, "(?<=positive': )\\d+")),
+      neutral  = as.numeric(str_extract(sentiment_scores, "(?<=neutral': )\\d+")),
+      negative = as.numeric(str_extract(sentiment_scores, "(?<=negative': )\\d+")),
+      discussion_volume = positive + neutral + negative,
+      discussion_volume_log = log1p(discussion_volume),
+      sentiment_index = ifelse(
+        discussion_volume == 0, 0,
+        (positive - negative) / discussion_volume
+      )
+    )
+}
+
+get_metrics <- function(actual, predicted) {
+  tibble(
+    MAE = mae(actual, predicted),
+    R2  = cor(actual, predicted)^2
+  )
+}
+```
+
+```{r}
+fit_models <- function(train_df, test_df) {
+  
+  x_train <- model.matrix(log_worldwide ~ ., train_df)[, -1]
+  x_test  <- model.matrix(log_worldwide ~ ., test_df)[, -1]
+  
+  y_train <- train_df$log_worldwide
+  y_test  <- test_df$log_worldwide
+  
+  set.seed(123)
+  cv_en <- cv.glmnet(x_train, y_train, alpha = 0.5)
+  
+  en_model <- glmnet(
+    x_train,
+    y_train,
+    alpha = 0.5,
+    lambda = cv_en$lambda.min
+  )
+  
+  en_pred <- predict(en_model, x_test)
+  
+  set.seed(123)
+  rf_model <- randomForest(
+    x = x_train,
+    y = y_train,
+    ntree = 500,
+    mtry = floor(sqrt(ncol(x_train)))
+  )
+  
+  rf_pred <- predict(rf_model, x_test)
+  
+  dtrain <- xgb.DMatrix(data = x_train, label = y_train)
+  dtest  <- xgb.DMatrix(data = x_test, label = y_test)
+  
+  xgb_params <- list(
+    objective = "reg:squarederror",
+    eta = 0.05,
+    max_depth = 6,
+    subsample = 0.8,
+    colsample_bytree = 0.8
+  )
+  
+  set.seed(123)
+  xgb_model <- xgb.train(
+    params = xgb_params,
+    data = dtrain,
+    nrounds = 500,
+    verbose = 0
+  )
+  
+  xgb_pred <- predict(xgb_model, dtest)
+  
+  results <- data.frame(
+    Model = c("Elastic Net", "Random Forest", "XGBoost"),
+    MAE   = round(c(
+      mae(y_test, en_pred),
+      mae(y_test, rf_pred),
+      mae(y_test, xgb_pred)
+    ), 3),
+    R2    = round(c(
+      cor(y_test, en_pred)^2,
+      cor(y_test, rf_pred)^2,
+      cor(y_test, xgb_pred)^2
+    ), 3)
+  )
+  
+  list(
+    x_train = x_train,
+    x_test  = x_test,
+    y_train = y_train,
+    y_test  = y_test,
+    en_model = en_model,
+    rf_model = rf_model,
+    xgb_model = xgb_model,
+    results = results
+  )
+}
+```
+
+```{r}
+movies  <- movies  %>% mutate(title_clean = clean_title(Movie_Title))
+youtube <- youtube %>% mutate(title_clean = clean_title(name))
+
+matched_youtube_full <- movies %>%
+  inner_join(youtube, by = c("title_clean", "Year" = "year"))
+```
+
+```{r}
+youtube_base <- matched_youtube_full %>%
+  extract_sentiment() %>%
+  mutate(main_genre = as.factor(main_genre))
+```
+
+```{r}
+youtube_clean <- youtube_base %>%
+  group_by(title_clean, Year) %>%
+  summarise(
+    sentiment_index = mean(sentiment_index, na.rm = TRUE),
+    discussion_volume_log = mean(discussion_volume_log, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+write.csv(youtube_clean, "youtube_clean.csv", row.names = FALSE)
+```
+
+```{r}
+youtube_reduced <- youtube_base %>%
+  select(
+    log_worldwide,
+    log_budget,
+    Year,
+    main_genre,
+    discussion_volume_log,
+    sentiment_index
+  ) %>%
+  na.omit()
+
+set.seed(123)
+idx <- createDataPartition(youtube_reduced$log_worldwide, p = 0.8, list = FALSE)
+
+reduced_fit <- fit_models(youtube_reduced[idx, ], youtube_reduced[-idx, ])
+reduced_fit$results
+```
+
+```{r}
+youtube_full <- youtube_base %>%
+  select(
+    log_worldwide,
+    log_budget,
+    imdb_rating,
+    imdb_votes_log,
+    Metascore,
+    RottenTomatoes,
+    runtime_num,
+    Year,
+    main_genre,
+    discussion_volume_log,
+    sentiment_index
+  ) %>%
+  na.omit()
+
+set.seed(123)
+idx_full <- createDataPartition(youtube_full$log_worldwide, p = 0.8, list = FALSE)
+
+full_fit <- fit_models(youtube_full[idx_full, ], youtube_full[-idx_full, ])
+full_fit$results
+```
+
+```{r}
+bind_rows(
+  reduced_fit$results %>% mutate(Spec = "Reduced"),
+  full_fit$results %>% mutate(Spec = "Full")
+)
+```
+
+```{r}
+ggplot(youtube_base, aes(x = discussion_volume_log)) +
+  geom_histogram(bins = 30, fill = "#4C78A8") +
+  theme_minimal()
+```
+
+```{r}
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+
+# -------- REDUCED --------
+youtube_reduced_df <- tibble(
+  actual = reduced_fit$y_test,
+  ElasticNet = as.numeric(predict(reduced_fit$en_model, reduced_fit$x_test)),
+  RandomForest = predict(reduced_fit$rf_model, reduced_fit$x_test),
+  XGBoost = predict(reduced_fit$xgb_model, reduced_fit$x_test)
+)
+
+youtube_reduced_long <- youtube_reduced_df %>%
+  pivot_longer(-actual, names_to = "Model", values_to = "pred")
+
+ggplot(youtube_reduced_long, aes(x = actual, y = pred)) +
+  geom_point(alpha = 0.4) +
+  geom_abline(color = "red") +
+  facet_wrap(~ Model) +
+  coord_equal() +
+  labs(
+    title = "Predicted vs Actual log(Worldwide Revenue) - YouTube Reduced Model",
+    x = "actual",
+    y = "pred"
+  ) +
+  theme_minimal()
+
+
+# -------- FULL --------
+youtube_full_df <- tibble(
+  actual = full_fit$y_test,
+  ElasticNet = as.numeric(predict(full_fit$en_model, full_fit$x_test)),
+  RandomForest = predict(full_fit$rf_model, full_fit$x_test),
+  XGBoost = predict(full_fit$xgb_model, full_fit$x_test)
+)
+
+youtube_full_long <- youtube_full_df %>%
+  pivot_longer(-actual, names_to = "Model", values_to = "pred")
+
+ggplot(youtube_full_long, aes(x = actual, y = pred)) +
+  geom_point(alpha = 0.4) +
+  geom_abline(color = "red") +
+  facet_wrap(~ Model) +
+  coord_equal() +
+  labs(
+    title = "Predicted vs Actual log(Worldwide Revenue) - YouTube Full Model",
+    x = "actual",
+    y = "pred"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+# -------- BOTH SHAP PLOTS IN ONE WINDOW --------
+
+# Reduced
+shap_values_red <- shap.values(
+  xgb_model = reduced_fit$xgb_model,
+  X_train   = reduced_fit$x_train
+)
+
+shap_long_red <- shap.prep(
+  shap_contrib = shap_values_red$shap_score,
+  X_train      = reduced_fit$x_train
+)
+
+shap.plot.summary(shap_long_red)
+
+
+# Full
+shap_values_full <- shap.values(
+  xgb_model = full_fit$xgb_model,
+  X_train   = full_fit$x_train
+)
+
+shap_long_full <- shap.prep(
+  shap_contrib = shap_values_full$shap_score,
+  X_train      = full_fit$x_train
+)
+
+shap.plot.summary(shap_long_full)
+```
+
+
